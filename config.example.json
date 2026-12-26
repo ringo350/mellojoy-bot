@@ -1,0 +1,97 @@
+{
+  "release_time": "12:00:00",
+  "proxies": [
+    null,
+    null,
+    null,
+    null
+  ],
+  "cart_open_delay_seconds": 10,
+  "cart_url": "https://www.mellojoyjapan.com/cart/50772836188400:3",
+  "final_reload_before_release_seconds": 110,
+  "final_reload_stagger_seconds": 5,
+  "frame_url": "https://www.mellojoyjapan.com/cart/50772836188400:1",
+  "profiles": [
+    {
+      "name": "account1",
+      "email": null
+    },
+    {
+      "name": "account2",
+      "email": null
+    },
+    {
+      "name": "account3",
+      "email": null
+    },
+    {
+      "name": "account4",
+      "email": null
+    }
+  ],
+  "refresh_interval_seconds": 480,
+  "refresh_stop_before_release_seconds": 150,
+  "seats": [
+    {
+      "frame_minutes_before_release": 55,
+      "name": "seat1",
+      "profile": "account1"
+    },
+    {
+      "frame_minutes_before_release": 54,
+      "name": "seat2",
+      "profile": "account2"
+    },
+    {
+      "frame_minutes_before_release": 53,
+      "name": "seat3",
+      "profile": "account3"
+    },
+    {
+      "frame_minutes_before_release": 52,
+      "name": "seat4",
+      "profile": "account4"
+    },
+    {
+      "frame_minutes_before_release": 51,
+      "name": "seat5",
+      "profile": "account1"
+    },
+    {
+      "frame_minutes_before_release": 50,
+      "name": "seat6",
+      "profile": "account2"
+    },
+    {
+      "frame_minutes_before_release": 49,
+      "name": "seat7",
+      "profile": "account3"
+    },
+    {
+      "frame_minutes_before_release": 48,
+      "name": "seat8",
+      "profile": "account4"
+    }
+  ],
+  "keywords": [],
+  "catalog": {
+    "モメンドウフ": {
+      "variant_id": "50772836188400",
+      "quantity": 3
+    }
+  },
+  "seat_range": {
+    "start_time": "11:04",
+    "end_time": "11:17",
+    "tabs_per_account": 3
+  },
+  "inventory_watch": true,
+  "inventory_poll_seconds": 0.4,
+  "inventory_watch_start_before_seconds": 7,
+  "inventory_watch_timeout_seconds": 180,
+  "quantity_per_product": 3,
+  "max_product_kinds": 4,
+  "exclude_keywords": [],
+  "update_url": "https://raw.githubusercontent.com/ringo350/mellojoy-bot/main/update.json",
+  "payment_method": "google_pay"
+}
