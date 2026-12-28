@@ -51,6 +51,7 @@ def save_config(data: dict) -> None:
     while len(proxies) < len(profiles):
         proxies.append(None)
     current["proxies"] = proxies[: len(profiles)]
+    current["buy_all"] = bool(data.get("buy_all", True))
     current["keywords"] = [line.strip() for line in data.get("keywords_text", "").splitlines() if line.strip()]
     current["exclude_keywords"] = [line.strip() for line in data.get("exclude_keywords_text", "").splitlines() if line.strip()]
     current["quantity_per_product"] = int(data.get("quantity_per_product", 3))
@@ -73,6 +74,7 @@ def public_config() -> dict:
     return {
         "emails": [profile.get("email") or "" for profile in config.get("profiles", [])],
         "proxies_text": "\n".join(proxy or "" for proxy in config.get("proxies", [])),
+        "buy_all": config.get("buy_all", True),
         "keywords_text": "\n".join(config.get("keywords", [])),
         "exclude_keywords_text": "\n".join(config.get("exclude_keywords", [])),
         "quantity_per_product": config.get("quantity_per_product", 3),
@@ -245,8 +247,8 @@ HTML = r"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mellojoy bot 管理画面</title>
 <style>
-body{font-family:system-ui,sans-serif;background:#f5f5f7;color:#222;margin:0;padding:24px}
-main{max-width:900px;margin:auto;background:white;border-radius:16px;padding:24px;box-shadow:0 4px 24px #0001}
+body{font-family:system-ui,sans-serif;background:linear-gradient(180deg,#1d4ed8,#172554);color:#fff;margin:0;padding:24px}
+main{max-width:900px;margin:auto;background:rgba(255,255,255,.08);border-radius:16px;padding:24px}
 h1{margin-top:0} label{display:block;font-weight:700;margin:18px 0 6px}
 input,textarea{width:100%;box-sizing:border-box;padding:10px;border:1px solid #bbb;border-radius:8px;font:inherit}
 textarea{min-height:96px} .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -254,12 +256,12 @@ button{border:0;border-radius:9px;padding:12px 18px;margin:18px 8px 0 0;font-wei
 button.secondary{background:#e8e8ec;color:#222} #message{margin-top:16px;white-space:pre-wrap}
 small{color:#666}
 </style></head><body><main>
-<h1>Mellojoy bot 管理画面 <small id="version"></small></h1>
-<p>メールアドレスを入れて保存し、「ログイン画面を開く」を押すと、アカウントごとのChromeが開きます。認証コードは各Chromeで入力してください。</p>
+<h1 style="text-align:center">mellojoy PC版 <small id="version"></small></h1><div id="tower" style="background:#2563eb;border-radius:10px;padding:14px;text-align:center;font-weight:800;font-size:20px">12時に見るタブ</div><div id="tower_status" style="margin:12px 0;white-space:pre-line">司令塔 待機中</div>
+<p><b>順番: ①事前ログイン → ②スタンバイ開始。</b>ログインはスタート時ではなく、事前に済ませてください。①では12席すべてのChromeが開き、各窓へメールアドレスを自動入力します。コード送信は各アカウントの1窓目だけ行い、その窓でコードを入力してログインすると、認証Cookieだけを同じアカウントの他2窓へ引き継いで自動でログイン状態にします（カートCookieは引き継がないので席は独立したままです）。引き継ぎでログイン状態にならない窓は、個別にコード送信へ切り替わるので、その窓へコードを入力してください。②スタンバイ開始時はログイン処理をしません。ログイン状態を確認するだけで、未ログインの可能性がある席があれば警告表示します（ログイン画面は開かず、コードも送信しません）。パスワードは保存しません（メールコード方式）。プロキシはアカウント単位です（同じアカウントの3窓は同じプロキシ）。</p>
 <div id="emails" class="grid"></div>
 <label>プロキシURL（1行に1つ、アカウント順）</label>
 <textarea id="proxies" placeholder="http://ID:パスワード@ホスト:ポート"></textarea>
-<label>キーワード（1行に1つ）</label>
+<label><input type="checkbox" id="buy_all" style="width:auto"> 絞り込まない（出た商品を全部買う）</label><label>キーワード（1行に1つ）</label>
 <textarea id="keywords" placeholder="A040&#10;Z002"></textarea>
 <label>除外キーワード（1行に1つ）</label>
 <textarea id="exclude_keywords" placeholder="福袋"></textarea>
@@ -285,8 +287,10 @@ small{color:#666}
 <button onclick="action('test')">動作テスト</button>
 <button class="secondary" onclick="checkUpdate()">更新チェック</button>
 <button class="secondary" onclick="applyUpdate()">最新版へ更新</button>
-<button onclick="action('login')">ログイン画面を開く</button>
-<button onclick="action('run')">スタンバイ開始</button>
+<div style="margin-top:18px;font-weight:800">① 事前ログイン（スタート前にやる）</div>
+<button onclick="action('pre-login')">事前ログイン（12窓）</button>
+<div style="margin-top:18px;font-weight:800">② スタンバイ開始（ログイン確認と警告のみ）</div>
+<button onclick="action('run')">スタンバイ開始</button><button class="secondary" onclick="action('stop')">止める</button>
 <button onclick="action('run-now')">今すぐスタンバイ開始</button>
 <button class="secondary" onclick="loadConfig()">再読み込み</button>
 </div>
@@ -306,12 +310,12 @@ let lastProxyResults=[];
 async function loadConfig(){
  const c=await (await fetch('/api/config')).json();
  $('emails').innerHTML=c.emails.map((v,i)=>`<div><label>アカウント${i+1} メールアドレス</label><input class="email" value="${v.replaceAll('"','&quot;')}"></div>`).join('');
- $('proxies').value=c.proxies_text; $('keywords').value=c.keywords_text; $('exclude_keywords').value=c.exclude_keywords_text; $('quantity').value=c.quantity_per_product; $('max_kinds').value=c.max_product_kinds; $('poll_seconds').value=c.inventory_poll_seconds; $('payment_method').value=c.payment_method||'google_pay';
+ $('buy_all').checked=c.buy_all!==false; $('proxies').value=c.proxies_text; $('keywords').value=c.keywords_text; $('exclude_keywords').value=c.exclude_keywords_text; $('quantity').value=c.quantity_per_product; $('max_kinds').value=c.max_product_kinds; $('poll_seconds').value=c.inventory_poll_seconds; $('payment_method').value=c.payment_method||'google_pay';
  $('cart_url').value=c.cart_url; $('frame_url').value=c.frame_url; $('release_time').value=c.release_time;
  $('seat_start').value=c.seat_start_time; $('seat_end').value=c.seat_end_time; $('tabs_per_account').value=c.tabs_per_account;
 }
 async function save(){
- const body={emails:[...document.querySelectorAll('.email')].map(x=>x.value),proxies_text:$('proxies').value,keywords_text:$('keywords').value,exclude_keywords_text:$('exclude_keywords').value,quantity_per_product:$('quantity').value,max_product_kinds:$('max_kinds').value,inventory_poll_seconds:$('poll_seconds').value,payment_method:$('payment_method').value,cart_url:$('cart_url').value,frame_url:$('frame_url').value,release_time:$('release_time').value,seat_start_time:$('seat_start').value,seat_end_time:$('seat_end').value,tabs_per_account:$('tabs_per_account').value};
+ const body={emails:[...document.querySelectorAll('.email')].map(x=>x.value),proxies_text:$('proxies').value,buy_all:$('buy_all').checked,keywords_text:$('keywords').value,exclude_keywords_text:$('exclude_keywords').value,quantity_per_product:$('quantity').value,max_product_kinds:$('max_kinds').value,inventory_poll_seconds:$('poll_seconds').value,payment_method:$('payment_method').value,cart_url:$('cart_url').value,frame_url:$('frame_url').value,release_time:$('release_time').value,seat_start_time:$('seat_start').value,seat_end_time:$('seat_end').value,tabs_per_account:$('tabs_per_account').value};
  const r=await (await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
  $('message').textContent=r.message; return r.ok;
 }
@@ -349,7 +353,10 @@ async function action(name){
 }
 async function checkUpdate(){const r=await (await fetch('/api/update-check')).json();$('message').textContent=r.message||(r.update_available?`新しいバージョン v${r.latest} があります`:`最新版です v${r.version}`);}
 async function applyUpdate(){if(!confirm('最新版へ更新しますか？設定・ログイン・ログは保持されます。'))return;$('message').textContent='更新中...';const r=await (await fetch('/api/update-apply',{method:'POST'})).json();$('message').textContent=r.message||r.error||'更新完了';}
-async function loadQueueMonitor(){const r=await (await fetch('/api/queue-monitor')).json();const summary=r.summary;if(summary){$('queue_summary').innerHTML=`<span style="color:#60a5fa;font-weight:700">🚦 Queue UPDATE</span><span>いま並ぶと <b style="font-size:22px">約${summary.wait_minutes}分</b></span><span>通過予定 <b style="font-size:22px">${summary.estimated_exit||'-'}</b></span><span>開始 ${summary.started_at||'-'}</span><small>基準: ${summary.source||''}</small>`;}}
+async function loadQueueMonitor(){const r=await (await fetch('/api/queue-monitor')).json();
+ const order=r.watch_order||[]; const tower=$('tower'); tower.textContent='12時に見るタブ'+(order.length?' '+order.map(x=>x+'席目').join(' → '):''); tower.style.background=order.length?'#16a34a':'#2563eb';
+ const remain=r.release?Math.max(0,Math.floor((new Date(r.release)-Date.now())/1000)):null;
+ $('tower_status').textContent=`動作中\n開いた席 ${r.opened||0} / ${r.total_seats||12}\n12時まで あと ${remain===null?'-':Math.floor(remain/3600)+':'+String(Math.floor(remain%3600/60)).padStart(2,'0')+':'+String(remain%60).padStart(2,'0')}\nキーワード: ${$('buy_all').checked?'絞り込まない':$('keywords').value} / 1商品 ${$('quantity').value}個\nセッション: 未確認（正常断定しません）${(r.login_warnings&&r.login_warnings.length)?'\n⚠ '+r.login_warnings.join('\n⚠ '):''}`;const summary=r.summary;if(summary){$('queue_summary').innerHTML=`<span style="color:#60a5fa;font-weight:700">🚦 Queue UPDATE</span><span>いま並ぶと <b style="font-size:22px">約${summary.wait_minutes}分</b></span><span>通過予定 <b style="font-size:22px">${summary.estimated_exit||'-'}</b></span><span>開始 ${summary.started_at||'-'}</span><small>基準: ${summary.source||''}</small>`;}}
 let analysisText='';
 async function loadAnalysis(){const r=await (await fetch('/api/queue-monitor')).json();const seats=Object.values(r.seats||{}).sort((a,b)=>a.window-b.window||a.account-b.account);analysisText=seats.map(x=>`${x.label}\t${x.frame_at||''}\t${x.checkout_at||''}`).join('\n');$('analysis').innerHTML=seats.length?'<table style="width:100%;background:white;border-collapse:collapse"><tr><th>窓</th><th>枠取り</th><th>通過</th></tr>'+seats.map(x=>`<tr><td style="color:${x.color};font-weight:700">${x.label}</td><td>${x.frame_at||'-'}</td><td>${x.checkout_at||'-'}</td></tr>`).join('')+'</table>':'<p>解析データはまだありません</p>';}
 async function copyAnalysis(){await navigator.clipboard.writeText(analysisText);$('message').textContent='解析をコピーしました';}
@@ -414,12 +421,19 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": f"更新失敗: {exc}"})
             elif self.path == "/api/test":
                 self.send_json(start_process("test", ["--test"]))
-            elif self.path == "/api/login":
-                self.send_json(start_process("login", ["--login"]))
+            elif self.path in ("/api/pre-login", "/api/login"):
+                self.send_json(start_process("login", ["--pre-login"]))
             elif self.path == "/api/run-now":
                 self.send_json(start_process("run", ["--start-now"]))
             elif self.path == "/api/run":
                 self.send_json(start_process("run", []))
+            elif self.path == "/api/stop":
+                proc = processes.get("run")
+                if proc and proc.poll() is None:
+                    proc.terminate()
+                    self.send_json({"ok": True, "message": "止めました"})
+                else:
+                    self.send_json({"ok": True, "message": "動作中のスタンバイはありません"})
             else:
                 self.send_json({"ok": False, "message": "not found"}, 404)
         except Exception as exc:

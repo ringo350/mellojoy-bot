@@ -93,5 +93,6 @@
   "max_product_kinds": 4,
   "exclude_keywords": [],
   "update_url": "https://raw.githubusercontent.com/ringo350/mellojoy-bot/main/update.json",
-  "payment_method": "google_pay"
+  "payment_method": "google_pay",
+  "buy_all": true
 }

@@ -61,8 +61,17 @@ class SeatConfig:
     window_index: int = 1
 
     @property
+    def profile_dir_name(self) -> str:
+        # 窓ごとに独立プロファイル（垢1窓1と垢1窓2も分離）。席名は一意性検証済み。
+        return self.name
+
+    @property
     def label(self) -> str:
         return f"垢{self.account_index}窓{self.window_index}"
+
+    @property
+    def seat_no(self) -> int:
+        return (self.window_index - 1) * 4 + self.account_index
 
     @property
     def color(self) -> str:
@@ -93,6 +102,7 @@ class BotConfig:
     max_product_kinds: int = 4
     exclude_keywords: tuple[str, ...] = ()
     keywords: tuple[str, ...] = ()
+    buy_all: bool = True
     catalog: dict[str, dict[str, Any]] | None = None
     payment_method: str = "google_pay"
 
@@ -151,14 +161,22 @@ def load_config(path: Path) -> BotConfig:
                 )
         seats = tuple(generated)
     else:
-        seats = tuple(
-            SeatConfig(
-                name=str(item["name"]),
-                profile=str(item["profile"]),
-                frame_minutes_before_release=float(item["frame_minutes_before_release"]),
+        profile_order = {profile.name: i + 1 for i, profile in enumerate(profiles)}
+        window_counts: dict[str, int] = {}
+        explicit = []
+        for item in raw["seats"]:
+            profile_name = str(item["profile"])
+            window_counts[profile_name] = window_counts.get(profile_name, 0) + 1
+            explicit.append(
+                SeatConfig(
+                    name=str(item["name"]),
+                    profile=profile_name,
+                    frame_minutes_before_release=float(item["frame_minutes_before_release"]),
+                    account_index=profile_order.get(profile_name, 1),
+                    window_index=window_counts[profile_name],
+                )
             )
-            for item in raw["seats"]
-        )
+        seats = tuple(explicit)
     if not profiles:
         raise ValueError("profiles が空です")
     for profile in profiles:
@@ -218,6 +236,7 @@ def load_config(path: Path) -> BotConfig:
         max_product_kinds=int(raw.get("max_product_kinds", 4)),
         exclude_keywords=tuple(str(x) for x in raw.get("exclude_keywords", [])),
         keywords=tuple(str(x) for x in raw.get("keywords", [])),
+        buy_all=bool(raw.get("buy_all", True)),
         catalog=dict(raw.get("catalog", {})),
         payment_method=str(raw.get("payment_method", "google_pay")),
     )
@@ -232,9 +251,8 @@ def load_config(path: Path) -> BotConfig:
 def next_release_datetime(release_time: time, now: datetime | None = None) -> datetime:
     now = now or datetime.now()
     release = datetime.combine(now.date(), release_time)
-    # If the user starts shortly after release, keep today's release so the
-    # cart step can run immediately. More than 30 minutes later means tomorrow.
-    if now > release + timedelta(minutes=30):
+    # 12時を過ぎたら翌日扱い
+    if now > release:
         release += timedelta(days=1)
     return release
 
@@ -300,6 +318,7 @@ class ConfigState:
             cart_url=loaded.cart_url,
             cart_open_delay_seconds=loaded.cart_open_delay_seconds,
             keywords=loaded.keywords,
+            buy_all=loaded.buy_all,
             catalog=loaded.catalog,
             inventory_watch=loaded.inventory_watch,
             inventory_poll_seconds=loaded.inventory_poll_seconds,
@@ -483,7 +502,7 @@ def select_products(candidates: list[dict[str, Any]], config: BotConfig) -> list
         return any(word.lower() in text for word in config.exclude_keywords if word)
 
     candidates = [item for item in candidates if not excluded(item)]
-    if not config.keywords:
+    if config.buy_all or not config.keywords:
         return candidates[: config.max_product_kinds]
     selected: list[dict[str, Any]] = []
     used: set[str] = set()
@@ -606,7 +625,18 @@ async def update_queue_monitor(seat: SeatConfig, snapshot: dict[str, Any], relea
             "updated_at": datetime.now().strftime("%H:%M:%S"),
             "frame_at": frame_at.strftime("%H:%M:%S") if frame_at else _queue_monitor_data["seats"].get(seat.label, {}).get("frame_at"),
             "checkout_at": _queue_monitor_data["seats"].get(seat.label, {}).get("checkout_at"),
+            "seat_no": seat.seat_no,
+            "health": snapshot.get("health", "unconfirmed"),
+            "abnormal_history": _queue_monitor_data["seats"].get(seat.label, {}).get("abnormal_history", []),
         }
+        if snapshot.get("abnormal_reason"):
+            hist = _queue_monitor_data["seats"][seat.label]["abnormal_history"]
+            if not hist or hist[-1].get("reason") != snapshot["abnormal_reason"]:
+                hist.append({"at": datetime.now().strftime("%H:%M:%S"), "reason": snapshot["abnormal_reason"]})
+        ready_seats = sorted([v["seat_no"] for v in _queue_monitor_data["seats"].values() if v["state"] in ("checkout", "cart") and datetime.now() >= release])
+        _queue_monitor_data["watch_order"] = ready_seats
+        _queue_monitor_data["opened"] = len(_queue_monitor_data["seats"])
+        _queue_monitor_data["total_seats"] = 12
         if snapshot.get("state") == "checkout" and not _queue_monitor_data["seats"][seat.label].get("checkout_at"):
             _queue_monitor_data["seats"][seat.label]["checkout_at"] = datetime.now().strftime("%H:%M:%S")
         queue_seats = [item for item in _queue_monitor_data["seats"].values() if item["state"] == "queue" and item["wait_minutes"] is not None]
@@ -639,8 +669,11 @@ async def queue_snapshot(page: Page) -> dict[str, Any]:
             "estimated_exit": datetime.now() + timedelta(minutes=wait) if wait is not None else None,
         }
     if any(word in compact for word in ("チェックアウト", "お支払い", "配送先")):
-        return {"state": "checkout", "wait_minutes": 0, "estimated_exit": datetime.now()}
-    return {"state": "unknown"}
+        return {"state": "checkout", "wait_minutes": 0, "estimated_exit": datetime.now(), "health": "unconfirmed"}
+    abnormal = None
+    if any(word in compact for word in ("セッションの有効期限", "再度ログイン", "認証エラー", "ログインしてください")):
+        abnormal = "認証エラー文言を検知"
+    return {"state": "unknown", "health": "abnormal" if abnormal else "unconfirmed", "abnormal_reason": abnormal}
 
 
 def queue_overlay_text(snapshot: dict[str, Any] | None, release: datetime | None) -> str:
@@ -662,56 +695,31 @@ def queue_overlay_text(snapshot: dict[str, Any] | None, release: datetime | None
 
 
 async def apply_seat_label(page: Page, seat: SeatConfig, snapshot: dict[str, Any] | None = None, release: datetime | None = None) -> None:
+    ready = bool(release and datetime.now() >= release and snapshot and snapshot.get("state") in ("checkout", "cart"))
     try:
         await page.evaluate(
-            """({label, color, queueText}) => {
+            """({seatNo, ready, queueText}) => {
                 const apply = () => {
-                    if (!document.title.startsWith(label)) document.title = label + ' | ' + document.title;
-                    let badge = document.getElementById('mellojoy-seat-label');
-                    if (!badge) {
-                        badge = document.createElement('div');
-                        badge.id = 'mellojoy-seat-label';
-                        document.documentElement.appendChild(badge);
-                    }
-                    badge.textContent = label;
-                    badge.style.cssText = `position:fixed;top:8px;left:8px;z-index:2147483647;background:${color};color:white;font:bold 18px sans-serif;padding:6px 10px;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.35);pointer-events:none`;
-                    let queueBadge = document.getElementById('mellojoy-queue-label');
-                    if (queueText) {
-                        if (!queueBadge) { queueBadge = document.createElement('div'); queueBadge.id='mellojoy-queue-label'; document.documentElement.appendChild(queueBadge); }
-                        queueBadge.textContent = queueText;
-                        queueBadge.style.cssText = `position:fixed;right:8px;bottom:8px;z-index:2147483647;background:rgba(17,24,39,.88);color:white;font:600 13px sans-serif;padding:6px 9px;border-left:4px solid ${color};border-radius:8px;pointer-events:none`;
-                    } else if (queueBadge) queueBadge.remove();
+                    let el = document.getElementById('mellojoy-seat-label');
+                    if (!el) { el = document.createElement('div'); el.id='mellojoy-seat-label'; document.documentElement.appendChild(el); }
+                    el.innerHTML = `<div>${seatNo}席目</div><small>このまま開いておいてください（触らないでください）</small>` + (queueText ? `<small>${queueText}</small>` : '');
+                    el.style.cssText = ready
+                      ? 'position:fixed;top:0;left:0;right:0;height:54px;z-index:2147483647;background:#16a34a;color:#fff;display:flex;align-items:center;justify-content:center;gap:12px;font:700 20px sans-serif;pointer-events:none'
+                      : 'position:fixed;inset:0;z-index:2147483647;background:linear-gradient(180deg,#1d4ed8,#172554);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;font:700 34px sans-serif;pointer-events:none;text-align:center';
+                    el.querySelectorAll('small').forEach(x=>x.style.cssText='font-size:14px;font-weight:600;opacity:.9');
                 };
                 apply();
                 if (!window.__mellojoyLabelTimer) window.__mellojoyLabelTimer = setInterval(apply, 1000);
             }""",
-            {
-                "label": seat.label,
-                "color": seat.color,
-                "queueText": queue_overlay_text(snapshot, release) if snapshot else "",
-            },
+            {"seatNo": seat.seat_no, "ready": ready, "queueText": queue_overlay_text(snapshot, release) if snapshot else ""},
         )
     except Exception:
         pass
 
 
 async def create_seat_window(context: BrowserContext, seat: SeatConfig, seat_index: int, total_seats: int, accounts: int) -> Page:
-    page: Page | None = None
-    try:
-        seed = context.pages[0] if context.pages else await context.new_page()
-        session = await context.new_cdp_session(seed)
-        before = set(context.pages)
-        await session.send("Target.createTarget", {"url": "about:blank", "newWindow": True})
-        for _ in range(50):
-            new_pages = [candidate for candidate in context.pages if candidate not in before]
-            if new_pages:
-                page = new_pages[-1]
-                break
-            await asyncio.sleep(0.1)
-    except Exception:
-        page = None
-    if page is None:
-        page = await context.new_page()
+    # 席ごとに独立プロファイル（独立コンテキスト）なので、その窓のページをそのまま使う
+    page = context.pages[0] if context.pages else await context.new_page()
     # Tile 4 accounts x 3 windows in row-major order: 垢1窓1 垢2窓1 ... / 垢1窓2 ...
     try:
         screen = await page.evaluate("() => ({width: screen.availWidth, height: screen.availHeight})")
@@ -731,6 +739,54 @@ async def create_seat_window(context: BrowserContext, seat: SeatConfig, seat_ind
         pass
     return page
 
+
+async def add_to_cart_no_navigate(page: Page, watcher: InventoryWatcher, config: BotConfig, logger: Logger, seat: SeatConfig) -> None:
+    """サイトへ戻らず、現在の画面のままカート追加する（再キュー回避）。支払いは押さない。"""
+    items = [{"id": item["variant_id"], "quantity": config.quantity_per_product} for item in watcher.products[: config.max_product_kinds]]
+    if not items:
+        logger.log(seat.label, "cart add skipped: no selected products (未確認)")
+        return
+    try:
+        result = await page.evaluate("""async (items) => {
+            const res = await fetch('/cart/add.js', {method:'POST', credentials:'include', headers:{'Content-Type':'application/json'}, body: JSON.stringify({items})});
+            return {ok: res.ok, status: res.status};
+        }""", items)
+        logger.log(seat.label, f"cart add (no navigate) ok={result.get('ok')} status={result.get('status')}")
+        await page.reload(wait_until="domcontentloaded", timeout=60_000)
+    except Exception as exc:
+        logger.log(seat.label, f"cart add error: {exc.__class__.__name__}")
+
+
+_seat_schedule: dict[int, datetime] = {}
+_opened_seats: set[int] = set()
+
+def reschedule_seats(eta_minutes: float, release: datetime, total: int) -> None:
+    center = release - timedelta(minutes=eta_minutes)
+    spread = timedelta(minutes=13)
+    for i in range(total):
+        if i in _opened_seats:
+            continue
+        at = center if total == 1 else center - spread/2 + spread * i/(total-1)
+        if at < datetime.now() + timedelta(seconds=5):
+            at = datetime.now() + timedelta(seconds=5 + i*10)
+        _seat_schedule[i] = at
+
+async def eta_probe(config: BotConfig, release: datetime, logger: Logger) -> None:
+    while datetime.now() < release:
+        try:
+            def _fetch():
+                req = urllib.request.Request(config.frame_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.read().decode("utf-8", "ignore")
+            html = await asyncio.to_thread(_fetch)
+            m = re.search(r'queueEtaSeconds"?\s*[:=]\s*(\d+(?:\.\d+)?)', html) or re.search(r'約\s*(\d+)\s*分', html)
+            if m and ("queue" in html.lower() or "お待ちください" in html or "順番待ち" in html):
+                eta = float(m.group(1)) / 60 if "queueEtaSeconds" in html else float(m.group(1))
+                reschedule_seats(eta, release, len(config.seats))
+                logger.log("eta", f"並び検知 ETA約{eta:.0f}分 → 席時刻再計算 center={release - timedelta(minutes=eta):%H:%M:%S}")
+        except Exception:
+            pass
+        await asyncio.sleep(60)
 
 async def run_seat(
     context: BrowserContext,
@@ -752,7 +808,11 @@ async def run_seat(
         seat.label,
         f"scheduled frame={frame_at:%H:%M:%S} cart={cart_at:%H:%M:%S}",
     )
-    await sleep_until(frame_at)
+    _seat_schedule.setdefault(seat_index, frame_at)
+    while datetime.now() < _seat_schedule[seat_index]:
+        await asyncio.sleep(min(5, max(0.1, (_seat_schedule[seat_index] - datetime.now()).total_seconds())))
+    frame_at = _seat_schedule[seat_index]
+    _opened_seats.add(seat_index)
     page = await create_seat_window(context, seat, seat_index, len(config.seats), len(config.profiles))
     await navigate(page, config.frame_url, logger, seat.label, "frame")
     await apply_seat_label(page, seat)
@@ -797,11 +857,9 @@ async def run_seat(
                 logger.log(seat.label, "waiting for cart step")
                 await inventory_watcher.ready.wait()
                 latest = config_state.refresh()
-                cart_page = await context.new_page()
-                await navigate(cart_page, inventory_watcher.cart_url or cart_url_for(latest, logger, seat.label), logger, seat.label, "cart")
-                await cart_page.bring_to_front()
-                await apply_seat_label(cart_page, seat)
-                await select_address_and_card(cart_page, logger, seat.label, config.payment_method)
+                await add_to_cart_no_navigate(page, inventory_watcher, latest, logger, seat)
+                await apply_seat_label(page, seat, await queue_snapshot(page), release)
+                await select_address_and_card(page, logger, seat.label, config.payment_method)
                 logger.log(seat.label, "ready for manual checkout/payment")
                 return
             logger.log(seat.label, "final reload")
@@ -814,11 +872,9 @@ async def run_seat(
     logger.log(seat.label, "waiting for cart step")
     await inventory_watcher.ready.wait()
     latest = config_state.refresh()
-    cart_page = await context.new_page()
-    await navigate(cart_page, inventory_watcher.cart_url or cart_url_for(latest, logger, seat.label), logger, seat.label, "cart")
-    await cart_page.bring_to_front()
-    await apply_seat_label(cart_page, seat)
-    await select_address_and_card(cart_page, logger, seat.label, config.payment_method)
+    await add_to_cart_no_navigate(page, inventory_watcher, latest, logger, seat)
+    await apply_seat_label(page, seat, await queue_snapshot(page), release)
+    await select_address_and_card(page, logger, seat.label, config.payment_method)
     logger.log(seat.label, "ready for manual checkout/payment")
 
 
@@ -867,8 +923,9 @@ def proxy_options(profile: ProfileConfig) -> dict[str, str] | None:
     return options
 
 
-async def launch_context(playwright: Any, profile: ProfileConfig) -> BrowserContext:
-    profile_dir = PROFILE_ROOT / seat.label
+async def launch_context(playwright: Any, profile: ProfileConfig, seat: SeatConfig | None = None) -> BrowserContext:
+    # プロキシはアカウント単位（profile）、プロファイルは窓単位（seat）で分離
+    profile_dir = PROFILE_ROOT / (seat.profile_dir_name if seat else profile.name)
     profile_dir.mkdir(parents=True, exist_ok=True)
     return await playwright.chromium.launch_persistent_context(
         user_data_dir=str(profile_dir),
@@ -880,29 +937,266 @@ async def launch_context(playwright: Any, profile: ProfileConfig) -> BrowserCont
     )
 
 
-async def login_mode(config: BotConfig) -> None:
+
+# --- ログイン補助（メールコード方式） ---
+# 認証Cookieだけを同アカウントの他窓へ引き継ぐ。カート系は席独立のため絶対にコピーしない。
+_CART_COOKIE_NAMES = {"cart", "cart_currency", "cart_sig", "cart_ts", "checkout", "checkout_token"}
+_TRACKING_COOKIE_PREFIXES = ("_shopify_y", "_shopify_s", "_shopify_sa", "_landing_page", "_orig_referrer", "_s", "_y")
+_AUTH_COOKIE_HINTS = ("session", "auth", "customer", "login", "secure_customer", "__secure-")
+
+def is_auth_cookie(cookie: dict[str, Any]) -> bool:
+    name = str(cookie.get("name", ""))
+    lower = name.lower()
+    domain = str(cookie.get("domain", "")).lower().lstrip(".")
+    if not (domain.endswith("mellojoyjapan.com") or domain.endswith("shopify.com") or domain.endswith("myshopify.com")):
+        return False
+    if lower in _CART_COOKIE_NAMES or lower.startswith("cart") or "checkout" in lower:
+        return False
+    if any(lower == prefix or lower.startswith(prefix + "_") for prefix in _TRACKING_COOKIE_PREFIXES):
+        return False
+    return any(hint in lower for hint in _AUTH_COOKIE_HINTS)
+
+def filter_auth_cookies(cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """add_cookies用に認証Cookieだけを整形する。値はログ・ファイルに出さない。"""
+    result = []
+    for cookie in cookies:
+        if not is_auth_cookie(cookie):
+            continue
+        item: dict[str, Any] = {
+            "name": cookie["name"],
+            "value": cookie["value"],
+            "domain": cookie["domain"],
+            "path": cookie.get("path") or "/",
+        }
+        if cookie.get("expires") and float(cookie["expires"]) > 0:
+            item["expires"] = float(cookie["expires"])
+        if cookie.get("httpOnly") is not None:
+            item["httpOnly"] = bool(cookie["httpOnly"])
+        if cookie.get("secure") is not None:
+            item["secure"] = bool(cookie["secure"])
+        if cookie.get("sameSite") in ("Strict", "Lax", "None"):
+            item["sameSite"] = cookie["sameSite"]
+        result.append(item)
+    return result
+
+def seats_by_account(config: BotConfig) -> dict[str, list[SeatConfig]]:
+    grouped: dict[str, list[SeatConfig]] = {}
+    for seat in config.seats:
+        grouped.setdefault(seat.profile, []).append(seat)
+    for seats in grouped.values():
+        seats.sort(key=lambda seat: seat.window_index)
+    return grouped
+
+async def fill_login_email(page: Page, email: str | None) -> bool:
+    if not email:
+        return False
+    selectors = (
+        'input[type="email"]',
+        'input[autocomplete="email"]',
+        'input[name*="email" i]',
+        'input[id*="email" i]',
+        'input[placeholder*="メール"]',
+        'input[placeholder*="email" i]',
+    )
+    for selector in selectors:
+        try:
+            field = page.locator(selector).first
+            if await field.count() and await field.is_visible():
+                await field.fill(email, timeout=5000)
+                return True
+        except Exception:
+            continue
+    return False
+
+async def submit_login_email(page: Page) -> bool:
+    try:
+        return bool(await page.evaluate("""() => {
+            const els = [...document.querySelectorAll('button, input[type="submit"], [role="button"]')];
+            const label = e => ((e.innerText || e.value || '') + ' ' + (e.getAttribute('aria-label') || '')).trim();
+            const el = els.find(e => /continue|log ?in|sign ?in|ログイン|続ける|コードを送信|送信する/i.test(label(e)) && !e.disabled)
+                || els.find(e => e.type === 'submit' && !e.disabled);
+            if (!el) return false;
+            el.click();
+            return true;
+        }"""))
+    except Exception:
+        return False
+
+async def is_logged_in(page: Page) -> bool:
+    try:
+        url = page.url.lower()
+        if any(word in url for word in ("/login", "/auth", "sign-in", "signin")):
+            # ログイン画面でもコード入力中は未ログイン
+            text = await page.locator("body").inner_text(timeout=3000)
+            if not any(word in text for word in ("ログアウト", "注文履歴", "アカウント情報")):
+                return False
+        text = await page.locator("body").inner_text(timeout=3000)
+        if any(word in text for word in ("ログアウト", "注文履歴", "アカウント情報", "order history", "log out", "sign out")):
+            return True
+        # メール入力欄が残っていれば未ログイン
+        email_fields = page.locator('input[type="email"], input[autocomplete="email"]')
+        for index in range(min(await email_fields.count(), 5)):
+            if await email_fields.nth(index).is_visible():
+                return False
+        return "/account" in url
+    except Exception:
+        return False
+
+async def transfer_auth_cookies(source: BrowserContext, targets: list[BrowserContext]) -> int:
+    """認証Cookieだけを他窓へ引き継ぐ。戻り値は引き継いだCookie数（値は出さない）。"""
+    cookies = filter_auth_cookies(await source.cookies())
+    if not cookies:
+        return 0
+    for target in targets:
+        await target.add_cookies(cookies)
+    return len(cookies)
+
+
+def login_status_from_cookies(seat: SeatConfig, cookies: list[dict[str, Any]]) -> dict[str, Any]:
+    """認証Cookieの有無だけでログイン状態の可能性を判定する（画面は開かない）。
+
+    Cookieがある＝ログイン済みとは断定しない。ない席は未ログインの可能性として警告対象。
+    """
+    auth = filter_auth_cookies(cookies)
+    return {
+        "label": seat.label,
+        "seat_no": seat.seat_no,
+        "auth_cookie_count": len(auth),
+        "possibly_logged_in": bool(auth),
+        "warning": None if auth else f"{seat.label}: 未ログインの可能性（認証Cookieなし）。事前ログインをしてください",
+    }
+
+def login_warnings(results: list[dict[str, Any]]) -> list[str]:
+    return [r["warning"] for r in results if r.get("warning")]
+
+async def check_login_states(contexts: dict[str, BrowserContext], config: BotConfig, logger: Logger) -> list[dict[str, Any]]:
+    """スタンバイ開始時のログイン確認のみ。ログイン画面を開かず、コード送信もしない。"""
+    results: list[dict[str, Any]] = []
+    for seat in config.seats:
+        context = contexts.get(seat.name)
+        try:
+            cookies = await context.cookies() if context is not None else []
+        except Exception:
+            cookies = []
+        result = login_status_from_cookies(seat, cookies)
+        results.append(result)
+        if result["warning"]:
+            logger.log(seat.label, f"WARNING {result['warning']}")
+        else:
+            logger.log(seat.label, "ログイン状態: 認証Cookieあり（ログイン済みの可能性、断定しません）")
+    warnings = login_warnings(results)
+    if warnings:
+        logger.log("main", f"WARNING 未ログインの可能性がある席が{len(warnings)}席あります。スタンバイは続行しますが、事前ログインを推奨します")
+    else:
+        logger.log("main", "ログイン確認: 全席に認証Cookieあり（ログイン済みの可能性）")
+    # 管理画面（司令塔）へ警告を反映
+    try:
+        async with _queue_monitor_lock:
+            _queue_monitor_data["login_warnings"] = warnings
+            _queue_monitor_data["login_checked_at"] = datetime.now().strftime("%H:%M:%S")
+            QUEUE_MONITOR_PATH.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = QUEUE_MONITOR_PATH.with_suffix(".tmp")
+            temp_path.write_text(json.dumps(_queue_monitor_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp_path.replace(QUEUE_MONITOR_PATH)
+    except Exception:
+        pass
+    return results
+
+async def pre_login_mode(config: BotConfig) -> None:
     if async_playwright is None:
         raise RuntimeError("Playwright が未導入です。setup.bat を実行してください")
-    print("各プロファイルのChromeを開きます。Mellojoyへ手動ログインしてください。")
-    print("パスワードや認証コードはこのツールへ入力しないでください。")
+    print("【事前ログイン】スタート前に行う準備です。12席すべてのChromeを開きます。管理画面で保存したメールアドレスを各窓へ自動入力します。")
+    print("コード送信はまず各アカウントの1窓目だけ行います（同じメールへ複数コードを送ると前のコードが無効になる可能性があるため）。")
+    print("1窓目でコードを入力してログインが完了すると、認証Cookieだけを同じアカウントの他2窓へ引き継ぎます（カートCookieは引き継ぎません）。")
+    print("引き継ぎでログイン状態にならない窓は、その窓へコード送信して個別入力に切り替えます。")
+    print("パスワードや認証コードはこのツールへ入力しないでください。コードは各Chromeで入力してください。")
+    grouped = seats_by_account(config)
     async with async_playwright() as playwright:
-        contexts = []
+        contexts: dict[str, BrowserContext] = {}
+        pages: dict[str, Page] = {}
         try:
-            for profile in config.profiles:
-                context = await launch_context(playwright, profile)
-                contexts.append(context)
-                page = await context.new_page()
-                await page.goto(
-                    "https://www.mellojoyjapan.com/account",
-                    wait_until="domcontentloaded",
-                    timeout=60_000,
-                )
-                print(f"[{seat.label}] ログイン画面を開きました")
-            await asyncio.to_thread(input, "全プロファイルのログイン後、Enterを押してください: ")
+            profiles_by_name = {profile.name: profile for profile in config.profiles}
+            for seat in config.seats:
+                profile = profiles_by_name[seat.profile]
+                context = await launch_context(playwright, profile, seat)
+                contexts[seat.name] = context
+                page = context.pages[0] if context.pages else await context.new_page()
+                pages[seat.name] = page
+                try:
+                    await page.goto(
+                        "https://www.mellojoyjapan.com/account",
+                        wait_until="domcontentloaded",
+                        timeout=60_000,
+                    )
+                    await page.wait_for_timeout(1500)
+                except Exception:
+                    print(f"[{seat.label}] ログイン画面を開けませんでした（未確認）")
+                    continue
+                if await is_logged_in(page):
+                    print(f"[{seat.label}] ログイン済みの可能性があります")
+                    continue
+                filled = await fill_login_email(page, profile.email)
+                print(f"[{seat.label}] メールアドレス{'自動入力済み' if filled else '未入力（管理画面で保存してください）'}")
+            # 各アカウント1窓目だけコード送信
+            pending: dict[str, list[SeatConfig]] = {}
+            for account, seats in grouped.items():
+                first = seats[0]
+                if await is_logged_in(pages[first.name]):
+                    pending[account] = seats
+                    continue
+                sent = await submit_login_email(pages[first.name])
+                print(f"[{first.label}] コード送信{'しました。届いたコードをこの窓へ入力してください' if sent else 'ボタンを押せませんでした。手動で送信してください'}")
+                pending[account] = seats
+            # ログイン完了を監視し、完了したアカウントから順にCookie引き継ぎ
+            deadline = datetime.now() + timedelta(minutes=15)
+            done: set[str] = set()
+            while pending and datetime.now() < deadline:
+                for account, seats in list(pending.items()):
+                    first = seats[0]
+                    if not await is_logged_in(pages[first.name]):
+                        continue
+                    print(f"[{first.label}] ログイン完了を検知しました")
+                    siblings = seats[1:]
+                    if siblings:
+                        try:
+                            count = await transfer_auth_cookies(
+                                contexts[first.name],
+                                [contexts[seat.name] for seat in siblings],
+                            )
+                        except Exception:
+                            count = 0
+                        print(f"[{first.label}] 認証Cookie {count}件を他{len(siblings)}窓へ引き継ぎました（カートは引き継いでいません）")
+                        for seat in siblings:
+                            try:
+                                await pages[seat.name].goto(
+                                    "https://www.mellojoyjapan.com/account",
+                                    wait_until="domcontentloaded",
+                                    timeout=60_000,
+                                )
+                                await pages[seat.name].wait_for_timeout(1500)
+                            except Exception:
+                                pass
+                            if await is_logged_in(pages[seat.name]):
+                                print(f"[{seat.label}] 引き継ぎでログイン状態になりました")
+                            else:
+                                profile = profiles_by_name[seat.profile]
+                                await fill_login_email(pages[seat.name], profile.email)
+                                sent = await submit_login_email(pages[seat.name])
+                                print(f"[{seat.label}] 引き継ぎではログイン状態にならなかったため、個別にコード送信{'しました。この窓へコードを入力してください' if sent else 'できませんでした。手動で送信してください'}")
+                    done.add(account)
+                    del pending[account]
+                if pending:
+                    await asyncio.sleep(2)
+            if pending:
+                print("15分以内にログイン完了を検知できないアカウントがあります。各窓で手動ログインしてください。")
+            await asyncio.to_thread(input, "全席のログイン後、Enterを押してください: ")
         finally:
-            for context in contexts:
+            for context in contexts.values():
                 await context.close()
 
+
+# 旧名互換
+login_mode = pre_login_mode
 
 async def run_mode(config: BotConfig, config_path: Path, start_now: bool = False) -> None:
     if async_playwright is None:
@@ -947,16 +1241,20 @@ async def run_mode(config: BotConfig, config_path: Path, start_now: bool = False
     watcher = asyncio.create_task(watch_config())
     inventory_watcher = InventoryWatcher(config_state, release, logger)
     inventory_task = asyncio.create_task(inventory_watcher.run())
+    eta_task = asyncio.create_task(eta_probe(config, release, logger))
 
     async with async_playwright() as playwright:
         contexts: dict[str, BrowserContext] = {}
         try:
-            for profile in config.profiles:
-                contexts[profile.name] = await launch_context(playwright, profile)
-            inventory_watcher.context = contexts[config.profiles[0].name]
+            profiles_by_name = {profile.name: profile for profile in config.profiles}
+            for seat in config.seats:
+                contexts[seat.name] = await launch_context(playwright, profiles_by_name[seat.profile], seat)
+            inventory_watcher.context = contexts[config.seats[0].name]
+            # スタンバイ開始時はログイン処理をしない。確認と警告のみ（ログイン画面・コード送信なし）
+            await check_login_states(contexts, config, logger)
             await asyncio.gather(
                 *(
-                    run_seat(contexts[seat.profile], seat, index, config, release, logger, config_state, inventory_watcher)
+                    run_seat(contexts[seat.name], seat, index, config, release, logger, config_state, inventory_watcher)
                     for index, seat in enumerate(config.seats)
                 )
             )
@@ -966,6 +1264,7 @@ async def run_mode(config: BotConfig, config_path: Path, start_now: bool = False
         finally:
             watcher.cancel()
             inventory_task.cancel()
+            eta_task.cancel()
             for context in contexts.values():
                 await context.close()
 
@@ -981,18 +1280,22 @@ async def test_mode(config: BotConfig, config_path: Path) -> None:
     async with async_playwright() as playwright:
         contexts: dict[str, BrowserContext] = {}
         try:
-            for profile in config.profiles:
-                context = await launch_context(playwright, profile)
-                contexts[profile.name] = context
+            profiles_by_name = {profile.name: profile for profile in config.profiles}
+            for seat in config.seats:
+                profile = profiles_by_name[seat.profile]
+                context = await launch_context(playwright, profile, seat)
+                contexts[seat.name] = context
                 page = context.pages[0] if context.pages else await context.new_page()
                 try:
                     await page.goto("https://www.mellojoyjapan.com/account", wait_until="domcontentloaded", timeout=30_000)
                     await page.wait_for_timeout(2000)
                     state = await page_state(page)
                     logged_in = "login" not in page.url.lower() and "sign" not in page.url.lower()
-                    logger.log(profile.name, f"ログイン状態={'保存済みの可能性' if logged_in else '要ログイン'} {state}")
+                    logger.log(seat.label, f"ログイン状態={'保存済みの可能性' if logged_in else '要ログイン'} {state}")
                 except Exception as exc:
-                    logger.log(profile.name, f"ログイン確認失敗: {exc.__class__.__name__}")
+                    logger.log(seat.label, f"ログイン確認失敗: {exc.__class__.__name__}")
+                if seat.window_index != 1:
+                    continue
                 try:
                     ip_page = await context.new_page()
                     await ip_page.goto("https://api.ipify.org?format=json", wait_until="domcontentloaded", timeout=15_000)
@@ -1005,7 +1308,7 @@ async def test_mode(config: BotConfig, config_path: Path) -> None:
             # Product fetch and cart generation dry run through first profile.
             config_state = ConfigState(config_path, config, logger)
             watcher = InventoryWatcher(config_state, datetime.now(), logger)
-            watcher.context = contexts[config.profiles[0].name]
+            watcher.context = contexts[config.seats[0].name]
             try:
                 products = await watcher.fetch_products()
                 available = available_variants(products)
@@ -1032,7 +1335,7 @@ def print_schedule(config: BotConfig) -> None:
     print(f"release: {release:%Y-%m-%d %H:%M:%S}")
     for seat in config.seats:
         frame_at = frame_datetime(release, seat.frame_minutes_before_release)
-        print(f"{seat.label} ({seat.profile}): frame {frame_at:%H:%M:%S}")
+        print(f"{seat.label} (account={seat.profile} profile_dir=profiles/{seat.profile_dir_name}): frame {frame_at:%H:%M:%S}")
     cart_at = release + timedelta(seconds=config.cart_open_delay_seconds)
     print(f"cart: {cart_at:%H:%M:%S}")
 
@@ -1040,7 +1343,7 @@ def print_schedule(config: BotConfig) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Mellojoy launch assistant prototype")
     parser.add_argument("--config", default="config.json", help="設定JSON")
-    parser.add_argument("--login", action="store_true", help="各プロファイルで手動ログイン")
+    parser.add_argument("--login", "--pre-login", dest="login", action="store_true", help="事前ログイン（スタート前に行う準備。12窓・メール自動入力・コード手動・認証Cookie引き継ぎ）")
     parser.add_argument("--schedule", action="store_true", help="予定時刻だけ表示")
     parser.add_argument("--test", action="store_true", help="注文しない動作テスト")
     parser.add_argument("--start-now", action="store_true", help="最初の設定時刻を無視して今すぐ開始")
@@ -1061,7 +1364,7 @@ def main() -> int:
     if args.test:
         asyncio.run(test_mode(config, config_path))
     elif args.login:
-        asyncio.run(login_mode(config))
+        asyncio.run(pre_login_mode(config))
     else:
         asyncio.run(run_mode(config, config_path, start_now=args.start_now))
     return 0
