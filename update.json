@@ -1,5 +1,6 @@
 {
-  "version": "3.3.0",
-  "zip_url": "https://github.com/ringo350/mellojoy-bot/releases/download/v3.3.0/mellojoy-bot-prototype-v3.3.0.zip",
+  "version": "3.4.0",
+  "zip_url": "https://github.com/ringo350/mellojoy-bot/releases/download/v3.4.0/mellojoy-bot-prototype-v3.4.0.zip",
+  "sha256": "caae4d7434b9dcd4be84d0434082544d30ffe7165cb35dc8c0f3f450e9a6122f",
   "notes": "Mellojoy bot update"
 }

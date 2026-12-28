@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
+import stat
 import time
 import shutil
 import subprocess
@@ -157,11 +160,108 @@ def check_update() -> dict:
         "latest": latest,
         "update_available": version_tuple(latest) > version_tuple(VERSION),
         "zip_url": info.get("zip_url", ""),
+        "sha256": str(info.get("sha256", "")).strip().lower(),
         "notes": info.get("notes", ""),
     }
 
 
-def apply_update() -> dict:
+# 更新時に絶対に上書き・削除しないもの（設定・ログイン状態・ログ・仮想環境・バックアップ）
+UPDATE_PRESERVE = {"config.json", "profiles", "logs", ".venv", "backups", "__pycache__"}
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_sha256(path: Path, expected: str) -> None:
+    """update.json の sha256 とダウンロードZIPを照合する。不一致・未記載は更新中止。"""
+    expected = str(expected or "").strip().lower()
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise ValueError("update.json に正しい sha256 がありません。更新を中止しました")
+    actual = sha256_file(path)
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError("ZIPのSHA-256が一致しません。更新を中止しました")
+
+
+def safe_extract_zip(zip_path: Path, extract_dir: Path) -> None:
+    """パストラバーサル対策つきでZIPを展開する。
+
+    絶対パス・ドライブ指定・「..」・展開先の外へ出るパス・シンボリックリンクは拒否する。
+    """
+    extract_dir = Path(extract_dir)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    root = extract_dir.resolve()
+    with zipfile.ZipFile(zip_path) as archive:
+        for member in archive.infolist():
+            name = member.filename.replace("\\", "/")
+            if not name or name.endswith("/"):
+                continue
+            parts = [part for part in name.split("/") if part not in ("", ".")]
+            if (
+                name.startswith("/")
+                or (len(name) >= 2 and name[1] == ":")  # C: などのドライブ指定
+                or ".." in parts
+                or not parts
+            ):
+                raise ValueError(f"不正なパスを含むZIPです: {member.filename}")
+            # Unix系シンボリックリンクは展開先外を指しうるため拒否
+            mode = (member.external_attr >> 16) & 0xFFFF
+            if mode and stat.S_ISLNK(mode):
+                raise ValueError(f"シンボリックリンクを含むZIPです: {member.filename}")
+            target = root.joinpath(*parts)
+            if root != target and root not in target.parents:
+                raise ValueError(f"展開先の外へ出るパスです: {member.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(member) as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def create_backup(base_dir: Path) -> Path:
+    """更新前に既存ファイル（設定・プロファイル・ログ等を除く）を backups/ へ退避する。"""
+    base_dir = Path(base_dir)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup_dir = base_dir / "backups" / f"backup-{stamp}"
+    suffix = 1
+    while backup_dir.exists():
+        suffix += 1
+        backup_dir = base_dir / "backups" / f"backup-{stamp}-{suffix}"
+    backup_dir.mkdir(parents=True)
+    for item in sorted(base_dir.iterdir()):
+        if item.name in UPDATE_PRESERVE:
+            continue
+        if item.is_dir() and not item.is_symlink():
+            shutil.copytree(item, backup_dir / item.name)
+        elif item.is_file():
+            shutil.copy2(item, backup_dir / item.name)
+    return backup_dir
+
+
+def restore_backup(base_dir: Path, backup_dir: Path) -> None:
+    """バックアップから元の状態へ戻す。設定・プロファイル・ログ等には触れない。"""
+    base_dir = Path(base_dir)
+    backup_dir = Path(backup_dir)
+    for item in list(base_dir.iterdir()):
+        if item.name in UPDATE_PRESERVE:
+            continue
+        if item.is_dir() and not item.is_symlink():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    for item in sorted(backup_dir.iterdir()):
+        if item.name in UPDATE_PRESERVE:
+            continue
+        if item.is_dir():
+            shutil.copytree(item, base_dir / item.name)
+        else:
+            shutil.copy2(item, base_dir / item.name)
+
+
+def apply_update(base_dir: Path | None = None) -> dict:
+    base_dir = Path(base_dir) if base_dir is not None else BASE_DIR
     info = check_update()
     if not info.get("update_available"):
         return {**info, "message": "最新版です"}
@@ -171,21 +271,34 @@ def apply_update() -> dict:
     with tempfile.TemporaryDirectory() as temp_dir:
         zip_path = Path(temp_dir) / "update.zip"
         urllib.request.urlretrieve(zip_url, zip_path)
+        # 整合性確認: 不一致なら何も変更せず中止
+        verify_sha256(zip_path, info.get("sha256", ""))
         extract_dir = Path(temp_dir) / "extract"
-        with zipfile.ZipFile(zip_path) as archive:
-            archive.extractall(extract_dir)
+        safe_extract_zip(zip_path, extract_dir)
         roots = [path for path in extract_dir.iterdir() if path.is_dir()]
-        source = roots[0] if len(roots) == 1 else extract_dir
-        preserve = {"config.json", "profiles", "logs", ".venv"}
-        for item in source.iterdir():
-            if item.name in preserve:
-                continue
-            target = BASE_DIR / item.name
-            if item.is_dir():
-                shutil.copytree(item, target, dirs_exist_ok=True)
-            else:
-                shutil.copy2(item, target)
-    return {**info, "message": f"v{info['latest']}へ更新しました。管理画面を再起動してください"}
+        files = [path for path in extract_dir.iterdir() if path.is_file()]
+        source = roots[0] if len(roots) == 1 and not files else extract_dir
+        for required in ("bot.py", "menu.py", "VERSION"):
+            if not (source / required).is_file():
+                raise ValueError(f"ZIPに {required} がありません。更新を中止しました")
+        backup_dir = create_backup(base_dir)
+        try:
+            for item in source.iterdir():
+                if item.name in UPDATE_PRESERVE:
+                    continue
+                target = base_dir / item.name
+                if item.is_dir():
+                    shutil.copytree(item, target, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, target)
+        except Exception:
+            restore_backup(base_dir, backup_dir)
+            raise
+    return {
+        **info,
+        "backup": str(backup_dir),
+        "message": f"v{info['latest']}へ更新しました（SHA-256確認済み、バックアップ: {backup_dir.name}）。管理画面を再起動してください",
+    }
 
 
 def process_status() -> dict:

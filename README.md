@@ -1,4 +1,4 @@
-# Mellojoy bot v3.3.0（Windows Chrome）
+# Mellojoy bot v3.4.0（Windows Chrome）
 
 iPhone版v1.13.0の仕様をPC版で再現した版です。アカウント4つ×3窓=12席すべて独立Chromeプロファイル（垢1窓1と垢1窓2も分離。Cookie/カート/ログイン分離）、プロキシはアカウントごとに分けられます（同じアカウントの3窓は同じプロキシ）。決済は手動です。
 
@@ -116,3 +116,34 @@ iPhone版v1.13.0の仕様をPC版で再現した版です。アカウント4つ�
 - 1窓目でコード入力してログインが完了すると、認証Cookieだけを同じアカウントの他2窓へ引き継ぎ、ログイン状態か確認します。カートCookie・チェックアウトCookie・計測Cookieは引き継ぎません。
 - 引き継ぎでログイン状態にならない場合は、その窓へ個別にコード送信して手動入力に切り替えます。Shopify側の仕様で認証Cookieだけではログイン状態にならない可能性があります（実機未確認）。
 - 認証情報・コード・Cookieの値はログやファイルに保存しません。
+
+## アップデートの安全性（v3.4.0）
+
+- ZIP展開時はパストラバーサル対策済みです。絶対パス・「..」・展開先の外へ出るパス・シンボリックリンクを含むZIPは拒否します。
+- ダウンロードしたZIPは、`update.json` の `sha256` と照合します。不一致、または `sha256` が未記載・不正な場合は、何も変更せず更新を中止します。電子署名は身内配布のため入れていません。
+- 更新前に既存ファイル（bot.py・menu.py・VERSION等）を `backups/backup-日時/` へ退避します。`config.json`・`profiles`・`logs`・`.venv` は上書きも削除もしません。更新途中で失敗した場合はバックアップから自動復元します。手動で戻す場合は、管理画面を閉じてから `backups` 内の該当フォルダの中身を本体フォルダへ上書きコピーしてください（`config.json` と `profiles` は触らないこと）。
+
+### update.json の作り方（配布側）
+
+順番が大事です。ZIPを作った後にハッシュを計算し、ZIPの外にある `update.json` へ書きます。ハッシュを書いた後にZIPを作り直すとハッシュが変わるので、作り直したら再計算してください。
+
+1. 配布ファイルをZIP化する（`config.json`・`profiles`・`logs`・`.venv`・`backups` は入れない）
+2. ZIPのSHA-256を計算する
+   - Windows PowerShell: `Get-FileHash .\mellojoy-bot-prototype-v3.4.0.zip -Algorithm SHA256`
+   - Mac/Linux: `shasum -a 256 mellojoy-bot-prototype-v3.4.0.zip`
+3. `update.json` に version・zip_url・sha256（小文字64桁）を書く
+
+```json
+{
+  "version": "3.4.0",
+  "zip_url": "https://github.com/ringo350/mellojoy-bot/releases/download/v3.4.0/mellojoy-bot-prototype-v3.4.0.zip",
+  "sha256": "ここに計算した64桁",
+  "notes": "Mellojoy bot update"
+}
+```
+
+4. ZIPをReleaseへ、`update.json` をリポジトリへアップロードする
+
+## 実機検証
+
+本番前に `VERIFY.md` の手順で、12窓起動・ログイン維持・同一アカウント窓間のカート同期・アップデート後の設定/プロファイル保持を確認してください。
