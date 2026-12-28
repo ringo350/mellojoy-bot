@@ -142,6 +142,57 @@ def log_tail(lines: int = 500, name: str | None = None) -> str:
     return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
 
 
+INSTANT_PASS_SECONDS = 60
+
+
+def _parse_hms(value: str | None) -> int | None:
+    if not value:
+        return None
+    parts = str(value).strip().split(":")
+    try:
+        nums = [int(part) for part in parts]
+    except ValueError:
+        return None
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    if len(nums) == 2:
+        return nums[0] * 3600 + nums[1] * 60
+    return None
+
+
+def format_log_copy(monitor: dict | None = None, log_text: str | None = None) -> str:
+    """コピペ用テキスト: 席ごとの枠入り・通過・即通過判定 + 最新ログ。
+
+    既存の解析コピー（枠取り→通過）と統合し、重複させない。
+    """
+    monitor = monitor if monitor is not None else queue_monitor()
+    seats = sorted(
+        (monitor.get("seats") or {}).values(),
+        key=lambda x: (x.get("window") or 0, x.get("account") or 0),
+    )
+    lines = ["席\t枠入り\t通過\t即通過\t状態"]
+    for seat in seats:
+        frame = seat.get("frame_at") or "-"
+        checkout = seat.get("checkout_at") or "-"
+        frame_sec = _parse_hms(seat.get("frame_at"))
+        checkout_sec = _parse_hms(seat.get("checkout_at"))
+        if frame_sec is not None and checkout_sec is not None:
+            diff = checkout_sec - frame_sec
+            if diff < 0:
+                diff += 24 * 3600
+            instant = f"即通過（{diff}秒）" if diff <= INSTANT_PASS_SECONDS else f"待ち{diff}秒"
+        elif checkout_sec is not None:
+            instant = "通過済み（枠入り不明）"
+        else:
+            instant = "未通過"
+        lines.append(f"{seat.get('label','-')}\t{frame}\t{checkout}\t{instant}\t{seat.get('state','unknown')}")
+    if not seats:
+        lines.append("（席データはまだありません）")
+    text = log_text if log_text is not None else log_tail()
+    lines.extend(["", "--- 最新ログ ---", text])
+    return "\n".join(lines)
+
+
 def version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in value.strip().lstrip("v").split(".") if part.isdigit())
 
@@ -412,9 +463,9 @@ small{color:#666}
 <div id="queue_summary" style="background:#1f2937;color:white;border-left:6px solid #dc2626;border-radius:12px;padding:10px 14px;margin-bottom:12px;font-size:16px;display:flex;gap:24px;align-items:center;flex-wrap:wrap">キューモニター待機中</div>
 <h2>解析</h2>
 <div id="analysis"></div>
-<button class="secondary" onclick="copyAnalysis()">枠取り→通過だけコピー</button>
+<button class="secondary" onclick="copyLog()">ログをコピー（枠入り・通過・即通過つき）</button>
 <label>ログ</label>
-<select id="log_file" onchange="loadLogs()"></select>
+<select id="log_file" onchange="loadLogs()"></select> <button class="secondary" onclick="copyLog()">ログをコピー</button>
 <pre id="logs" style="background:#111;color:#eee;padding:14px;border-radius:10px;max-height:420px;overflow:auto;white-space:pre-wrap"></pre>
 <p><small>この画面はこのPC内だけで開きます。プロキシURL入りのconfig.jsonは他人へ渡さないでください。</small></p>
 </main><script>
@@ -470,9 +521,8 @@ async function loadQueueMonitor(){const r=await (await fetch('/api/queue-monitor
  const order=r.watch_order||[]; const tower=$('tower'); tower.textContent='12時に見るタブ'+(order.length?' '+order.map(x=>x+'席目').join(' → '):''); tower.style.background=order.length?'#16a34a':'#2563eb';
  const remain=r.release?Math.max(0,Math.floor((new Date(r.release)-Date.now())/1000)):null;
  $('tower_status').textContent=`動作中\n開いた席 ${r.opened||0} / ${r.total_seats||12}\n12時まで あと ${remain===null?'-':Math.floor(remain/3600)+':'+String(Math.floor(remain%3600/60)).padStart(2,'0')+':'+String(remain%60).padStart(2,'0')}\nキーワード: ${$('buy_all').checked?'絞り込まない':$('keywords').value} / 1商品 ${$('quantity').value}個\nセッション: 未確認（正常断定しません）${(r.login_warnings&&r.login_warnings.length)?'\n⚠ '+r.login_warnings.join('\n⚠ '):''}`;const summary=r.summary;if(summary){$('queue_summary').innerHTML=`<span style="color:#60a5fa;font-weight:700">🚦 Queue UPDATE</span><span>いま並ぶと <b style="font-size:22px">約${summary.wait_minutes}分</b></span><span>通過予定 <b style="font-size:22px">${summary.estimated_exit||'-'}</b></span><span>開始 ${summary.started_at||'-'}</span><small>基準: ${summary.source||''}</small>`;}}
-let analysisText='';
-async function loadAnalysis(){const r=await (await fetch('/api/queue-monitor')).json();const seats=Object.values(r.seats||{}).sort((a,b)=>a.window-b.window||a.account-b.account);analysisText=seats.map(x=>`${x.label}\t${x.frame_at||''}\t${x.checkout_at||''}`).join('\n');$('analysis').innerHTML=seats.length?'<table style="width:100%;background:white;border-collapse:collapse"><tr><th>窓</th><th>枠取り</th><th>通過</th></tr>'+seats.map(x=>`<tr><td style="color:${x.color};font-weight:700">${x.label}</td><td>${x.frame_at||'-'}</td><td>${x.checkout_at||'-'}</td></tr>`).join('')+'</table>':'<p>解析データはまだありません</p>';}
-async function copyAnalysis(){await navigator.clipboard.writeText(analysisText);$('message').textContent='解析をコピーしました';}
+async function loadAnalysis(){const r=await (await fetch('/api/queue-monitor')).json();const seats=Object.values(r.seats||{}).sort((a,b)=>a.window-b.window||a.account-b.account);$('analysis').innerHTML=seats.length?'<table style="width:100%;background:white;border-collapse:collapse"><tr><th>窓</th><th>枠取り</th><th>通過</th></tr>'+seats.map(x=>`<tr><td style="color:${x.color};font-weight:700">${x.label}</td><td>${x.frame_at||'-'}</td><td>${x.checkout_at||'-'}</td></tr>`).join('')+'</table>':'<p>解析データはまだありません</p>';}
+async function copyLog(){const name=$('log_file').value;const r=await (await fetch('/api/log-copy?name='+encodeURIComponent(name))).json();await navigator.clipboard.writeText(r.text);$('message').textContent='ログをコピーしました（席ごとの枠入り・通過・即通過つき）';}
 async function loadLogFiles(){const r=await (await fetch('/api/log-files')).json();const current=$('log_file').value;$('log_file').innerHTML=r.files.map(name=>`<option value="${name}">${name}</option>`).join('');if(r.files.includes(current))$('log_file').value=current;}
 async function loadLogs(){await loadLogFiles();const name=$('log_file').value;const r=await (await fetch('/api/logs?name='+encodeURIComponent(name))).json();const el=$('logs');const nearBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-40;el.textContent=r.log;if(nearBottom)el.scrollTop=el.scrollHeight;}
 fetch('/api/version').then(r=>r.json()).then(r=>$('version').textContent='v'+r.version);
@@ -511,6 +561,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/logs"):
             query = parse_qs(urlparse(self.path).query)
             self.send_json({"log": log_tail(name=(query.get("name") or [None])[0])})
+        elif self.path.startswith("/api/log-copy"):
+            query = parse_qs(urlparse(self.path).query)
+            name = (query.get("name") or [None])[0]
+            self.send_json({"text": format_log_copy(log_text=log_tail(name=name))})
         elif self.path == "/api/log-files":
             self.send_json({"files": log_files()})
         elif self.path == "/api/status":
